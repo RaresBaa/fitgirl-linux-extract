@@ -1,0 +1,1489 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Be the OOM killer's first pick: extraction can use 10+ GB, and every
+# helper started from here inherits the score.
+echo 1000 >"/proc/$$/oom_score_adj" 2>/dev/null || true
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CACHE_DIR="${FITGIRL_EXTRACT_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/fitgirl-extract}"
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+info() { echo ":: $*"; }
+
+_fg_fmt_bytes() {
+  local n=$1
+  if ((n >= 1073741824)); then
+    awk -v n="$n" 'BEGIN{printf "%.2fGB", n/1073741824}'
+  elif ((n >= 1048576)); then
+    awk -v n="$n" 'BEGIN{printf "%.1fMB", n/1048576}'
+  elif ((n >= 1024)); then
+    awk -v n="$n" 'BEGIN{printf "%.1fKB", n/1024}'
+  else
+    echo "${n}B"
+  fi
+}
+
+_fg_fmt_duration() {
+  local s=$1
+  if ((s < 0)); then s=0; fi
+  if ((s >= 3600)); then
+    printf '%dh%02dm' $((s / 3600)) $(((s % 3600) / 60))
+  elif ((s >= 60)); then
+    printf '%dm%02ds' $((s / 60)) $((s % 60))
+  else
+    printf '%ds' "$s"
+  fi
+}
+
+_fg_bar() {
+  local pct=$1 width=${2:-24}
+  if ((pct < 0)); then pct=0; fi
+  if ((pct > 100)); then pct=100; fi
+  local filled=$((pct * width / 100))
+  local bar rest
+  bar="$(printf '%*s' "$filled" '')"
+  bar="${bar// /#}"
+  rest="$(printf '%*s' $((width - filled)) '')"
+  rest="${rest// /-}"
+  printf '[%s%s]' "$bar" "$rest"
+}
+
+usage() {
+  cat <<'EOF'
+Usage: fitgirl-extract <repack-dir> -o <output-dir>
+
+Extract a FitGirl Repack on Linux using Wine.
+
+The helpers unarc.exe and CLS-srep.dll come prebuilt with the Nix package.
+Run from a checkout, they are built on first use (with nix, or with an i686
+mingw-w64 toolchain) and cached in ~/.cache/fitgirl-extract.
+
+Arguments:
+  <repack-dir>    Directory containing setup.exe and fg-*.bin (or older
+                  setup-fitgirl-*.bin) files
+  -o <output-dir> Where to extract the game files
+
+By default the install steps are read from setup.exe (via setup-recipe) and
+replayed in order: each archive goes to its recorded destination, and the
+installer's own commands (fgpack, x5n, x2n, ...) run under Wine in between.
+When that's not possible it falls back to extracting every archive in
+parallel into <output-dir>. Either way the result is checked against the
+repack's _Redist/fitgirl.md5 when it ships one.
+
+Options:
+  --no-recipe         Don't replay setup.exe's steps; extract every archive
+                      in parallel into <output-dir> (the old behaviour)
+  --no-verify         Skip the final check against _Redist/fitgirl.md5
+  --no-mover          Skip running mover/*.bat post-install scripts (only
+                      without the recipe)
+  --no-fgpack-finish  Skip x2/fsb post-processing of leftover .fgpack files
+                      (only without the recipe)
+  --only <bins>       Extract only these archives (comma-separated, e.g.
+                      fg-02.bin,fg-03), e.g. to retry one that failed.
+                      Implies --no-recipe and --no-verify
+  --check-only        Extract nothing: check an existing <output-dir>
+                      against _Redist/fitgirl.md5 (as taken from setup.exe)
+                      and exit non-zero if any file is missing or different
+  --verify            Only check the repack's fg-*.bin files against its MD5
+                      file (takes just <repack-dir>)
+  --build             Only build the cached helpers
+  --rebuild           Force a rebuild of the cached helpers
+  --help              Show this help
+
+Environment:
+  FITGIRL_EXTRACT_OPTIONAL  Optional archives to include, space-separated,
+                            without the fg-optional- prefix (e.g. "german-vo")
+  FITGIRL_EXTRACT_JOBS      Parallel jobs for command lists and checksums
+                            (default: number of CPUs)
+  FITGIRL_EXTRACT_STALL_TIMEOUT
+                            Seconds without progress before a worker is
+                            treated as hung (default: 60)
+  FITGIRL_EXTRACT_CACHE_DIR Where helpers are cached
+                            (default: ~/.cache/fitgirl-extract)
+
+Example:
+  fitgirl-extract "/mnt/games/Elden Ring [FitGirl Repack]" -o ~/Games/elden-ring
+
+Dependencies: wine, innoextract, setup-recipe (for the recipe replay), and nix
+or an i686 mingw-w64 toolchain (first run from a checkout). go is used to
+build setup-recipe and fgpack-finish when they aren't on PATH.
+EOF
+  exit 0
+}
+
+
+REPACK_DIR=""
+OUTPUT_DIR=""
+NO_MOVER=0
+NO_FGPACK_FINISH=0
+NO_RECIPE=0
+NO_VERIFY=0
+ONLY_BINS=""
+FORCE_REBUILD=0
+BUILD_ONLY=0
+VERIFY_ONLY=0
+CHECK_ONLY=0
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+  -o | --output)
+    OUTPUT_DIR="$2"
+    shift 2
+    ;;
+  --no-mover)
+    NO_MOVER=1
+    shift
+    ;;
+  --no-fgpack-finish)
+    NO_FGPACK_FINISH=1
+    shift
+    ;;
+  --no-recipe)
+    NO_RECIPE=1
+    shift
+    ;;
+  --no-verify)
+    NO_VERIFY=1
+    shift
+    ;;
+  --only)
+    # One archive can't be replayed out of recipe order, and the rest of the
+    # install isn't there to verify against.
+    ONLY_BINS="$2"
+    NO_RECIPE=1
+    NO_VERIFY=1
+    shift 2
+    ;;
+  --rebuild)
+    FORCE_REBUILD=1
+    shift
+    ;;
+  --build)
+    BUILD_ONLY=1
+    FORCE_REBUILD=1
+    shift
+    ;;
+  --verify)
+    VERIFY_ONLY=1
+    shift
+    ;;
+  --check-only)
+    CHECK_ONLY=1
+    shift
+    ;;
+  --help | -h) usage ;;
+  *)
+    if [[ -z "$REPACK_DIR" ]]; then
+      REPACK_DIR="$1"
+      shift
+    else
+      die "Unknown argument: $1"
+    fi
+    ;;
+  esac
+done
+
+if [[ "$BUILD_ONLY" -eq 0 && "$VERIFY_ONLY" -eq 0 ]]; then
+  [[ -n "$REPACK_DIR" ]] || die "Missing <repack-dir>. Run with --help for usage."
+  [[ -n "$OUTPUT_DIR" ]] || die "Missing -o <output-dir>. Run with --help for usage."
+elif [[ "$VERIFY_ONLY" -eq 1 ]]; then
+  [[ -n "$REPACK_DIR" ]] || die "Missing <repack-dir>. Usage: $0 --verify <repack-dir>"
+fi
+
+if [[ "$BUILD_ONLY" -eq 0 ]]; then
+  [[ -n "$REPACK_DIR" && -d "$REPACK_DIR" ]] || die "Repack directory not found: $REPACK_DIR"
+  REPACK_DIR="$(realpath "$REPACK_DIR")"
+fi
+
+if [[ "$BUILD_ONLY" -eq 0 && "$VERIFY_ONLY" -eq 0 ]]; then
+  OUTPUT_DIR="$(realpath -m "$OUTPUT_DIR")"
+
+  SETUP_EXE=""
+  for f in "$REPACK_DIR"/setup.exe "$REPACK_DIR"/Setup.exe "$REPACK_DIR"/SETUP.EXE; do
+    [[ -f "$f" ]] && SETUP_EXE="$f" && break
+  done
+  [[ -n "$SETUP_EXE" ]] || die "No setup.exe found in $REPACK_DIR"
+  # Older repacks name their archives setup-fitgirl-NN.bin instead.
+  shopt -s nullglob
+  BIN_FILES=("$REPACK_DIR"/fg-*.bin "$REPACK_DIR"/setup-fitgirl-*.bin)
+  shopt -u nullglob
+  [[ ${#BIN_FILES[@]} -gt 0 ]] || die "No fg-*.bin or setup-fitgirl-*.bin files found in $REPACK_DIR"
+fi
+
+# Whether an optional archive (fg-optional-<name>.bin) is listed in
+# FITGIRL_EXTRACT_OPTIONAL. Optionals can overwrite base files, so they're opt-in.
+_fg_optional_wanted() {
+  local opt
+  opt="$(basename "$1" .bin)"
+  opt="${opt#fg-optional-}"
+  [[ " ${FITGIRL_EXTRACT_OPTIONAL:-} " == *" $opt "* ]]
+}
+
+# Some repacks ship placeholder volumes that aren't archives, and unarc.dll
+# crashes on them under Wine. Only accept files with the FreeArc signature.
+_fg_is_freearc() {
+  [[ "$(head -c 4 "$1" | od -An -tx1 | tr -d ' \n')" == "41724301" ]]
+}
+
+# Fill BIN_FILES for the non-recipe path. --only takes names with or without
+# .bin and includes named optional archives.
+select_bins() {
+  local only_list=" " o f name
+  for o in ${ONLY_BINS//,/ }; do only_list+="${o%.bin} "; done
+  BIN_FILES=()
+  for f in "$REPACK_DIR"/fg-*.bin "$REPACK_DIR"/setup-fitgirl-*.bin; do
+    [[ -f "$f" ]] || continue
+    name="$(basename "$f" .bin)"
+    if [[ -n "$ONLY_BINS" ]]; then
+      [[ "$only_list" == *" $name "* ]] || continue
+      only_list="${only_list/ $name / }"
+    elif [[ "$name" == fg-optional-* ]] && ! _fg_optional_wanted "$f"; then
+      info "Skipping optional archive: $(basename "$f") (set FITGIRL_EXTRACT_OPTIONAL=\"${name#fg-optional-}\" to include)"
+      continue
+    fi
+    if ! _fg_is_freearc "$f"; then
+      info "Skipping $(basename "$f"): not a FreeArc archive ($(stat -c %s "$f") bytes, placeholder)"
+      continue
+    fi
+    BIN_FILES+=("$f")
+  done
+  [[ -z "${only_list// /}" ]] || die "--only: no such archive in $REPACK_DIR:$only_list"
+  [[ ${#BIN_FILES[@]} -gt 0 ]] || die "No fg-*.bin or setup-fitgirl-*.bin files to extract in $REPACK_DIR"
+
+  info "Found ${#BIN_FILES[@]} archive(s) in: $REPACK_DIR"
+}
+
+
+if [[ "$BUILD_ONLY" -eq 0 && "$VERIFY_ONLY" -eq 0 ]]; then
+  for cmd in wine innoextract; do
+    command -v "$cmd" >/dev/null 2>&1 || die "Missing dependency: $cmd"
+  done
+fi
+
+
+needs_build() {
+  [[ "$FORCE_REBUILD" -eq 1 ]] && return 0
+  [[ ! -f "$CACHE_DIR/unarc.exe" ]] && return 0
+  [[ ! -f "$CACHE_DIR/CLS-srep.dll" ]] && return 0
+  local src_dir="$SCRIPT_DIR/src"
+  [[ "$src_dir/unarc.cpp" -nt "$CACHE_DIR/unarc.exe" ]] && return 0
+  [[ "$src_dir/cls-srep.c" -nt "$CACHE_DIR/CLS-srep.dll" ]] && return 0
+  return 1
+}
+
+# Build unarc.exe and CLS-srep.dll into $CACHE_DIR: through the flake when nix
+# is available, otherwise with an i686 mingw-w64 toolchain on PATH.
+build_tools() {
+  mkdir -p "$CACHE_DIR"
+
+  local src_dir="$SCRIPT_DIR/src"
+  [[ -d "$src_dir" ]] || die "Source directory not found: $src_dir"
+
+  if command -v nix >/dev/null 2>&1 && [[ -f "$SCRIPT_DIR/flake.nix" ]]; then
+    info "Building unarc.exe and CLS-srep.dll with nix..."
+    local out
+    if out="$(nix build "$SCRIPT_DIR#fitgirl-extract-tools" --no-link --print-out-paths)" &&
+      install -m 644 "$out/unarc.exe" "$out/CLS-srep.dll" "$CACHE_DIR/"; then
+      info "Build cache ready: $CACHE_DIR"
+      return 0
+    fi
+    info "nix build failed, trying a mingw toolchain on PATH..."
+  fi
+
+  local MINGW_GCC=i686-w64-mingw32-gcc MINGW_GXX=i686-w64-mingw32-g++
+  command -v "$MINGW_GCC" >/dev/null 2>&1 ||
+    die "Need nix or $MINGW_GCC to build unarc.exe and CLS-srep.dll."
+
+  info "Building unarc.exe from source..."
+  $MINGW_GXX -o "$CACHE_DIR/unarc.exe" "$src_dir/unarc.cpp" -static ||
+    die "Failed to compile unarc.exe"
+
+  info "Building CLS-srep.dll from source..."
+  $MINGW_GCC -shared -static -o "$CACHE_DIR/CLS-srep.dll" \
+    "$src_dir/cls-srep.c" -lkernel32 -luser32 ||
+    die "Failed to compile CLS-srep.dll"
+
+  info "Build cache ready: $CACHE_DIR"
+}
+
+
+extract_tools() {
+  local workdir="$1"
+  info "Extracting tools from setup.exe..."
+
+  local tmpdir="$workdir/inno-dump"
+  mkdir -p "$tmpdir"
+  innoextract --dump -d "$tmpdir" "$SETUP_EXE" >/dev/null 2>&1
+
+  # innoextract --dump names files by install path, backslashes included
+  # ("{app}\_Redist\fitgirl.md5"). {tmp} files are the installer's tools; {app}
+  # files go under app/ with real subdirectories, for install_app_files.
+  mkdir -p "$workdir/tools" "$workdir/app"
+  find "$tmpdir" -maxdepth 1 -type f | while IFS= read -r f; do
+    local name
+    name="$(basename "$f")"
+    case "$name" in
+    *\\) ;;
+    \{app\}\\*)
+      name="${name#\{app\}\\}"
+      name="${name//\\//}"
+      mkdir -p "$workdir/app/$(dirname "$name")"
+      cp "$f" "$workdir/app/$name"
+      ;;
+    *) cp "$f" "$workdir/tools/${name#\{tmp\}\\}" ;;
+    esac
+  done
+
+  rm -rf "$tmpdir"
+
+  cp "$CACHE_DIR/unarc.exe" "$workdir/tools/unarc.exe"
+  cp "$CACHE_DIR/CLS-srep.dll" "$workdir/tools/CLS-srep.dll"
+
+  if [[ -f "$workdir/tools/CLS.ini" ]]; then
+    sed -i 's|TempPath={app}[^ ]*|TempPath=.\\temp|g' "$workdir/tools/CLS.ini"
+    sed -i 's|TmpPath={app}[^ ]*|TmpPath=.\\temp|g' "$workdir/tools/CLS.ini"
+    sed -i 's|ldmfTempPath={app}[^ ]*|ldmfTempPath=.\\temp|g' "$workdir/tools/CLS.ini"
+  fi
+
+  # arc.ini can contain an "fgrplc" placeholder (e.g. `bzip3.exe -dc -j fgrplc`)
+  # that the installer's fnr.exe replaces with the logical CPU count minus 1.
+  # Do the same here.
+  if [[ -f "$workdir/tools/arc.ini" ]] && grep -q "fgrplc" "$workdir/tools/arc.ini"; then
+    local fgrplc_cores=$(($(nproc) - 1))
+    sed -i "s/fgrplc/${fgrplc_cores}/g" "$workdir/tools/arc.ini"
+    info "Patched arc.ini: fgrplc -> $fgrplc_cores (cores-1, matches the installer's own fnr.exe)"
+  fi
+
+  info "Tools ready ($(ls "$workdir/tools/"*.dll "$workdir/tools/"*.exe 2>/dev/null | wc -l) files)"
+}
+
+
+# Whether any optional archive the repack ships is being installed.
+_fg_any_optional_wanted() {
+  local f
+  for f in "$REPACK_DIR"/fg-optional-*.bin; do
+    [[ -f "$f" ]] && _fg_optional_wanted "$f" && return 0
+  done
+  return 1
+}
+
+# Copy the files setup.exe installs itself (_Redist/: redists, fitgirl.md5)
+# into the game dir. *.addon files hold optional archives' checksums, which
+# the installer merges into fitgirl.md5 when one is selected.
+install_app_files() {
+  local workdir="$1"
+  local outdir="$2"
+  local any_optional=0 f n=0
+
+  _fg_any_optional_wanted && any_optional=1
+
+  mkdir -p "$outdir"
+  while IFS= read -r -d '' f; do
+    [[ "$f" == *.addon && "$any_optional" -eq 0 ]] && continue
+    mkdir -p "$outdir/$(dirname "$f")"
+    cp "$workdir/app/$f" "$outdir/$f"
+    n=$((n + 1))
+  done < <(cd "$workdir/app" && find . -type f -printf '%P\0')
+
+  ((n > 0)) && info "Copied $n file(s) from setup.exe into $outdir (_Redist etc.)"
+  return 0
+}
+
+
+STALL_TIMEOUT="${FITGIRL_EXTRACT_STALL_TIMEOUT:-60}" # seconds without log growth before a worker counts as hung
+
+# Print an archive's uncompressed size in bytes, or nothing if unknown.
+# unarc.dll's "l" reports "origsize <MiB> <low 32 bits of bytes>"; the MiB
+# figure is only used to count how often the low word wrapped.
+archive_origsize() {
+  local toolsdir="$1" win_bin="$2"
+  (cd "$toolsdir" && WINEDEBUG=-all timeout 120 wine unarc.exe unarc.dll l -cfgarc.ini "$win_bin" "" "" "" 2>/dev/null) |
+    tr -d '\r' | awk '$1 == "origsize" {
+      wraps = int(($2 * 1048576 - $3) / 4294967296 + 0.5)
+      if (wraps < 0) wraps = 0
+      printf "%.0f\n", wraps * 4294967296 + $3
+      exit
+    }'
+}
+
+# Whether a worker log reports an error. "filename ..." lines are ignored,
+# since games ship files like error.pyc.
+_fg_log_has_error() {
+  tr -d '\r' <"$1" 2>/dev/null | grep -v '^filename ' | grep -Eqi 'error([^a-z]|$)'
+}
+
+# Total bytes a worker has written, from the last "write" line in its log.
+# $2/$3 are the wrap count and raw value seen at the last progress poll; one
+# more wrap may have happened since.
+_fg_log_written() {
+  local log="$1" wraps="$2" last="$3" raw
+  raw="$(tail -c 65536 "$log" 2>/dev/null | tr -d '\r' | grep '^write ' | tail -1 | awk '{print $3}')" || true
+  raw=${raw:-$last}
+  ((raw < last - 1073741824)) && wraps=$((wraps + 1))
+  echo $((wraps * 4294967296 + raw))
+}
+
+# Kill every process left by the workers that ran in directory $1: anything
+# whose command line names a path under it (Wine shows Z:\ paths) or that has
+# it as cwd or an open file. Helpers can outlive their killed process group.
+# wineserver is shared by all workers and never matches.
+_fg_kill_under() {
+  local dir="$1" win pid comm
+  win="Z:${dir//\//\\}\\"
+  local pids=()
+  mapfile -t pids < <(
+    {
+      grep -l -a -i -F -- "$win" /proc/[0-9]*/cmdline 2>/dev/null
+      find /proc/[0-9]*/cwd /proc/[0-9]*/fd -maxdepth 1 \
+        \( -lname "$dir" -o -lname "$dir/*" -o -lname "$dir (deleted)" \) 2>/dev/null
+    } | cut -d/ -f3 | sort -u
+  )
+  for pid in "${pids[@]}"; do
+    [[ "$pid" == "$$" ]] && continue
+    read -r comm <"/proc/$pid/comm" 2>/dev/null || continue
+    [[ "$comm" == wineserver ]] && continue
+    kill -KILL "$pid" 2>/dev/null || true
+  done
+}
+
+EX_SEQ=0 # numbers every worker of the run, so batches don't reuse dirs or logs
+EX_LOGS=() # set by extract_archives: each worker's log, by EX_BINS index
+
+# Extract the archives in EX_BINS in parallel, each into the directory at the
+# same index of EX_DESTS. Every worker gets its own copy of tools/ as it is
+# now, so archives that extract codecs into it must be in an earlier batch.
+extract_archives() {
+  local workdir="$1"
+
+  local total=${#EX_BINS[@]}
+  local i=0
+  local pids=()
+  local logs=()
+  local toolsdirs=()
+  local names=()
+  local sizes=()
+  local origsizes=()
+
+  local k
+  for ((k = 0; k < total; k++)); do
+    local bin=${EX_BINS[k]} dest=${EX_DESTS[k]}
+    i=$((i + 1))
+    EX_SEQ=$((EX_SEQ + 1))
+    local name
+    name="$(basename "$bin")"
+    local win_bin="Z:${bin//\//\\}"
+    mkdir -p "$dest"
+    local win_outdir="Z:${dest//\//\\}"
+
+    local tmpdir="$workdir/temp-$EX_SEQ"
+    mkdir -p "$tmpdir"
+    local win_tmpdir="Z:${tmpdir//\//\\}"
+    local logfile
+    logfile="$workdir/log-$(printf %02d "$EX_SEQ")-$name.txt"
+
+    local toolsdir="$workdir/tools-$EX_SEQ"
+    cp -r "$workdir/tools" "$toolsdir"
+    # srep spills to a temp file in CLS.ini's TempPath (.\temp). If the folder
+    # is missing, srep crashes and unarc reports "archive data corrupted".
+    mkdir -p "$toolsdir/temp"
+
+    # Best effort: an unreadable listing just means the size check is skipped.
+    local origsize
+    origsize="$(archive_origsize "$toolsdir" "$win_bin" || true)"
+    origsizes+=("$origsize")
+
+    info "[$i/$total] Starting $name${origsize:+ ($(_fg_fmt_bytes "$origsize") uncompressed)}..."
+
+    # setsid gives the wine tree its own process group (pgid = its pid), so a
+    # stalled worker's helpers can be killed without touching other workers.
+    setsid bash -c '
+      cd "$1" || exit 1
+      exec env WINEDEBUG=-all wine unarc.exe unarc.dll x -o+ "-dp$2" "-w$3" -cfgarc.ini "$4" ""
+    ' _ "$toolsdir" "$win_outdir" "$win_tmpdir" "$win_bin" >"$logfile" 2>&1 &
+
+    pids+=($!)
+    logs+=("$logfile")
+    toolsdirs+=("$toolsdir")
+    names+=("$name")
+    sizes+=("$(stat -c %s "$bin" 2>/dev/null || echo 0)")
+  done
+
+  if ((total > 1)); then
+    info "All $total archives started in parallel. Waiting (stall timeout: ${STALL_TIMEOUT}s)..."
+  fi
+
+  local is_tty=0
+  [[ -t 1 ]] && is_tty=1
+
+  local now start_times=() last_log_size=() stall_secs=()
+  local read_last=() read_wraps=() write_last=() write_wraps=()
+  local finished=() status_line=()
+  now=$(date +%s)
+  for ((j = 0; j < total; j++)); do
+    start_times[j]=$now
+    last_log_size[j]=-1
+    stall_secs[j]=0
+    read_last[j]=0
+    read_wraps[j]=0
+    write_last[j]=0
+    write_wraps[j]=0
+    finished[j]=0
+    status_line[j]=""
+  done
+
+  local failed=0
+  local remaining=$total
+  local draw_lines=0
+  local tick=0
+  local wrap_threshold=1073741824 # 1 GiB: a drop this big between polls is a 32-bit counter wrap
+
+  while [[ "$remaining" -gt 0 ]]; do
+    sleep 2
+    tick=$((tick + 1))
+    now=$(date +%s)
+
+    for ((j = 0; j < total; j++)); do
+      [[ "${finished[j]}" -eq 1 ]] && continue
+
+      local pid=${pids[j]} log=${logs[j]}
+
+      if kill -0 "$pid" 2>/dev/null; then
+        local cur_size
+        cur_size=$(stat -c %s "$log" 2>/dev/null || echo 0)
+        if [[ "$cur_size" == "${last_log_size[j]}" ]]; then
+          stall_secs[j]=$((stall_secs[j] + 2))
+        else
+          stall_secs[j]=0
+          last_log_size[j]=$cur_size
+        fi
+
+        # External compressors (e.g. xtool.exe) can hang on exit under Wine after
+        # writing all their output, so FreeArcExtract never returns. Kill the worker's
+        # process group once it has been quiet for too long.
+        if [[ "${stall_secs[j]}" -ge "$STALL_TIMEOUT" ]]; then
+          kill -TERM -- "-$pid" 2>/dev/null || true
+          sleep 1
+          kill -KILL -- "-$pid" 2>/dev/null || true
+          wait "$pid" 2>/dev/null || true
+          _fg_kill_under "${toolsdirs[j]}"
+          # A stalled worker only counts as done if it wrote the archive's full
+          # size; anything less means the archive's tail is missing.
+          local written expected=${origsizes[j]}
+          written="$(_fg_log_written "$log" "${write_wraps[j]}" "${write_last[j]}")"
+          if _fg_log_has_error "$log"; then
+            status_line[j]="FAILED (stalled, errors in log)"
+            failed=$((failed + 1))
+          elif [[ -z "$expected" ]]; then
+            status_line[j]="FAILED (stalled; archive size unknown, cannot confirm it finished)"
+            failed=$((failed + 1))
+          elif ((written != expected)); then
+            status_line[j]="FAILED (stalled after $(_fg_fmt_bytes "$written") of $(_fg_fmt_bytes "$expected"))"
+            failed=$((failed + 1))
+          else
+            status_line[j]="done (helper hung on exit after writing all $(_fg_fmt_bytes "$expected"))"
+          fi
+          finished[j]=1
+          remaining=$((remaining - 1))
+          continue
+        fi
+
+        # Read the latest read/write counters from the end of the log, correcting
+        # for 32-bit wraps.
+        local recent raw
+        recent="$(tail -c 65536 "$log" 2>/dev/null)"
+        raw="$(grep '^read ' <<<"$recent" | tail -1 | awk '{print $3}')" || true
+        if [[ -n "$raw" ]]; then
+          if ((raw < read_last[j] - wrap_threshold)); then
+            read_wraps[j]=$((read_wraps[j] + 1))
+          fi
+          read_last[j]=$raw
+        fi
+        raw="$(grep '^write ' <<<"$recent" | tail -1 | awk '{print $3}')" || true
+        if [[ -n "$raw" ]]; then
+          if ((raw < write_last[j] - wrap_threshold)); then
+            write_wraps[j]=$((write_wraps[j] + 1))
+          fi
+          write_last[j]=$raw
+        fi
+      else
+        if wait "$pid"; then
+          local written expected=${origsizes[j]}
+          written="$(_fg_log_written "$log" "${write_wraps[j]}" "${write_last[j]}")"
+          if [[ -n "$expected" ]] && ((written != expected)); then
+            status_line[j]="FAILED (exited after writing $(_fg_fmt_bytes "$written") of $(_fg_fmt_bytes "$expected"))"
+            failed=$((failed + 1))
+          elif _fg_log_has_error "$log"; then
+            status_line[j]="completed with warnings"
+          else
+            status_line[j]="done"
+          fi
+        else
+          status_line[j]="FAILED (exit $?)"
+          failed=$((failed + 1))
+        fi
+        _fg_kill_under "${toolsdirs[j]}"
+        finished[j]=1
+        remaining=$((remaining - 1))
+      fi
+    done
+
+    # Redraw in place on a terminal; otherwise print a plain status line now
+    # and then.
+    if [[ "$is_tty" -eq 1 ]]; then
+      if [[ "$draw_lines" -gt 0 ]]; then
+        printf '\033[%dA' "$draw_lines"
+      fi
+      for ((j = 0; j < total; j++)); do
+        printf '\033[2K\r'
+        if [[ "${finished[j]}" -eq 1 ]]; then
+          printf '  %s: %s\n' "${names[j]}" "${status_line[j]}"
+        else
+          local read_total write_total pct elapsed rate eta_str
+          read_total=$((read_wraps[j] * 4294967296 + read_last[j]))
+          write_total=$((write_wraps[j] * 4294967296 + write_last[j]))
+          pct=0
+          [[ "${sizes[j]}" -gt 0 ]] && pct=$((read_total * 100 / sizes[j]))
+          ((pct > 100)) && pct=100
+          elapsed=$((now - start_times[j]))
+          eta_str="..."
+          if ((elapsed > 0 && read_total > 0 && sizes[j] > read_total)); then
+            rate=$((read_total / elapsed))
+            ((rate > 0)) && eta_str="$(_fg_fmt_duration $(((sizes[j] - read_total) / rate)))"
+          fi
+          printf '  %s: %s %3d%%  %s written  ETA %s\n' \
+            "${names[j]}" "$(_fg_bar "$pct")" "$pct" "$(_fg_fmt_bytes "$write_total")" "$eta_str"
+        fi
+      done
+      draw_lines=$total
+    elif ((tick % 5 == 0)) || [[ "$remaining" -lt "$total" ]]; then
+      for ((j = 0; j < total; j++)); do
+        [[ "${finished[j]}" -eq 1 ]] && continue
+        local read_total pct
+        read_total=$((read_wraps[j] * 4294967296 + read_last[j]))
+        pct=0
+        [[ "${sizes[j]}" -gt 0 ]] && pct=$((read_total * 100 / sizes[j]))
+        ((pct > 100)) && pct=100
+        info "  ${names[j]}: ${pct}%"
+      done
+    fi
+  done
+
+  if [[ "$is_tty" -ne 1 ]]; then
+    for ((j = 0; j < total; j++)); do
+      info "  ${names[j]}: ${status_line[j]}"
+    done
+  fi
+  EX_LOGS=("${logs[@]}")
+
+  if [[ "$failed" -gt 0 ]]; then
+    local keep failed_bins=""
+    keep="$(_fg_keep_logs "$workdir")"
+    for ((j = 0; j < total; j++)); do
+      [[ "${status_line[j]}" == FAILED* ]] && failed_bins+="${failed_bins:+,}${names[j]}"
+    done
+    echo "ERROR: $failed archive(s) failed to extract. Logs: $keep/" >&2
+    if [[ "$RECIPE_MODE" -eq 1 ]]; then
+      # Later steps depend on the failed archive, so only a full re-run
+      # (or --no-recipe --only, for repacks that don't need the recipe) helps.
+      echo "The install steps after it were not run. Re-run the whole extraction." >&2
+    else
+      echo "Retry just those with: $0 \"$REPACK_DIR\" -o \"$OUTPUT_DIR\" --only $failed_bins" >&2
+    fi
+    exit 1
+  fi
+}
+
+# $WORKDIR is deleted on exit, so copy its logs somewhere that survives and
+# print where.
+_fg_keep_logs() {
+  local workdir="$1" keep
+  keep="${XDG_STATE_HOME:-$HOME/.local/state}/fitgirl-extract/logs/$(date +%Y%m%d-%H%M%S)-$(basename "$REPACK_DIR")"
+  mkdir -p "$keep"
+  cp "$workdir"/log-*.txt "$keep/" 2>/dev/null || true
+  echo "$keep"
+}
+
+
+# --- setup.exe's install steps --------------------------------------------
+#
+# FitGirl installers interleave extraction with commands that rebuild files
+# (fgpack, x5n, x2n, inner FreeArc archives), and send some archives to {tmp}
+# or a subfolder of {app}. setup-recipe dumps that step list and run_recipe
+# replays it.
+
+RECIPE_MODE=0
+R_KIND=() R_SRC=() R_DST=() R_FILT=() R_PROG=() R_ARGS=() R_WD=() R_OPT=()
+R_MANIFEST=""
+R_CMD_FAILED=0
+
+# Path of the setup-recipe binary: on PATH when packaged, otherwise built
+# with go and cached.
+_fg_setup_recipe_bin() {
+  if command -v setup-recipe >/dev/null 2>&1; then
+    command -v setup-recipe
+    return 0
+  fi
+  local src="$SCRIPT_DIR/tools/setup-recipe"
+  local bin="${XDG_CACHE_HOME:-$HOME/.cache}/fitgirl-extract/setup-recipe"
+  [[ -d "$src" ]] && command -v go >/dev/null 2>&1 || return 1
+  if [[ ! -x "$bin" ]] || find "$src" \( -name '*.go' -o -name 'go.*' \) -newer "$bin" -print -quit | grep -q .; then
+    info "Building setup-recipe helper..." >&2
+    mkdir -p "$(dirname "$bin")"
+    (cd "$src" && go build -o "$bin" .) >&2 || return 1
+  fi
+  echo "$bin"
+}
+
+# Read setup.exe's steps into the R_* arrays. Fails, so the caller falls back
+# to extracting everything, when the helper is missing or finds no archives.
+load_recipe() {
+  local workdir="$1" bin field rec=()
+  local raw="$workdir/recipe.bin"
+  if ! bin="$(_fg_setup_recipe_bin)"; then
+    info "setup-recipe is unavailable (it needs go to build); extracting all archives instead of replaying setup.exe's steps."
+    return 1
+  fi
+  if ! "$bin" -0 "$SETUP_EXE" >"$raw" 2>"$workdir/log-setup-recipe.txt"; then
+    info "setup-recipe couldn't read setup.exe ($(head -1 "$workdir/log-setup-recipe.txt")); extracting all archives instead."
+    return 1
+  fi
+  while IFS= read -r -d '' field; do
+    rec+=("$field")
+    ((${#rec[@]} == 8)) || continue
+    if [[ "${rec[0]}" == manifest ]]; then
+      R_MANIFEST="${rec[1]}"
+    else
+      R_KIND+=("${rec[0]}") R_SRC+=("${rec[1]}") R_DST+=("${rec[2]}") R_FILT+=("${rec[3]}")
+      R_PROG+=("${rec[4]}") R_ARGS+=("${rec[5]}") R_WD+=("${rec[6]}") R_OPT+=("${rec[7]}")
+    fi
+    rec=()
+  done <"$raw"
+  if [[ " ${R_KIND[*]} " != *" extract "* ]]; then
+    info "setup-recipe found no extract steps in setup.exe; extracting all archives instead."
+    return 1
+  fi
+  info "Replaying ${#R_KIND[@]} install steps recovered from setup.exe"
+}
+
+# Resolve relative path $2 under directory $1 one component at a time,
+# matching existing entries case-insensitively the way Windows would.
+# Components that don't exist yet are kept as spelled.
+_fg_ci_path() {
+  local p="$1" c m parts=()
+  IFS=/ read -ra parts <<<"$2"
+  for c in "${parts[@]}"; do
+    case "$c" in
+    "" | .) continue ;;
+    ..) p="$(dirname "$p")" ;;
+    *)
+      if [[ ! -e "$p/$c" && -d "$p" ]]; then
+        m="$(find "$p" -mindepth 1 -maxdepth 1 -iname "$c" -print -quit 2>/dev/null)"
+        [[ -n "$m" ]] && c="${m##*/}"
+      fi
+      p="$p/$c"
+      ;;
+    esac
+  done
+  echo "$p"
+}
+
+# Linux path for a recipe path that starts with {app}, {tmp} or {src}.
+_fg_rpath() {
+  local s="$1" root
+  case "$s" in
+  "{app}"*) root="$R_APP" s="${s#\{app\}}" ;;
+  "{tmp}"*) root="$R_TMP" s="${s#\{tmp\}}" ;;
+  "{src}"*) root="$R_SRCDIR" s="${s#\{src\}}" ;;
+  *) return 1 ;;
+  esac
+  _fg_ci_path "$root" "${s//\\//}"
+}
+
+# A recipe string (command line, argument) with its path constants spelled
+# as the Windows paths Wine sees.
+_fg_rwin() {
+  local s="$1"
+  s="${s//\{app\}/Z:${R_APP//\//\\}}"
+  s="${s//\{tmp\}/Z:${R_TMP//\//\\}}"
+  s="${s//\{src\}/Z:${R_SRCDIR//\//\\}}"
+  printf '%s' "$s"
+}
+
+_fg_jobs() {
+  local n="${FITGIRL_EXTRACT_JOBS:-$(nproc)}"
+  ((n > 0)) || n=1
+  echo "$n"
+}
+
+# Run wine in the recipe's scratch prefix: no display, quiet, and first in
+# line for the OOM killer.
+_fg_wine() {
+  local choom=()
+  command -v choom >/dev/null 2>&1 && choom=(choom -n 1000 --)
+  env -u DISPLAY -u WAYLAND_DISPLAY WINEPREFIX="$R_PREFIX" WINEDEBUG=-all "${choom[@]}" wine "$@"
+}
+
+# Write cmd.exe lines $4... to a .bat named $3 that first changes to Windows
+# directory $2, run it, and append its output to log $1.
+_fg_run_lines() {
+  local log="$1" winwd="$2" bat="$WORKDIR/$3"
+  shift 3
+  {
+    printf '@echo off\r\ncd /d "%s"\r\n' "$winwd"
+    printf '%s\r\n' "$@"
+    printf 'exit /b %%errorlevel%%\r\n'
+  } >"$bat"
+  _fg_wine cmd /c "Z:${bat//\//\\}" >>"$log" 2>&1
+}
+
+# run.exe "<title>" <url> "<list>" 0 runs <list> behind a progress window and
+# does nothing without a display, so run the list here across parallel cmd.exe
+# instances. Each line ends in "&&del <input>"; a failing line also logs a
+# marker.
+_fg_run_list() {
+  local log="$1" winwd="$2" winlist="$3" list jobs k pids=() lines=() fails
+  [[ "$winlist" == [Zz]:\\* ]] || { echo "run.exe list not on Z: (unsubstituted path?): $winlist" >>"$log"; return 1; }
+  list="${winlist:2}"
+  list="${list//\\//}"
+  [[ -f "$list" ]] || { echo "run.exe list not found: $list" >>"$log"; return 1; }
+  mapfile -t lines < <(tr -d '\r' <"$list" | grep -v '^[[:space:]]*$')
+  jobs="$(_fg_jobs)"
+  ((jobs > ${#lines[@]})) && jobs=${#lines[@]}
+  ((jobs > 0)) || return 0
+  info "      ${#lines[@]} commands from $(basename "$list"), $jobs at a time"
+  for ((k = 0; k < jobs; k++)); do
+    printf '@echo off\r\ncd /d "%s"\r\n' "$winwd" >"$WORKDIR/list-$k.bat"
+  done
+  for ((k = 0; k < ${#lines[@]}; k++)); do
+    printf '%s || echo FITGIRL-EXTRACT-FAILED\r\n' "${lines[k]}" >>"$WORKDIR/list-$((k % jobs)).bat"
+  done
+  for ((k = 0; k < jobs; k++)); do
+    _fg_wine cmd /c "Z:${WORKDIR//\//\\}\\list-$k.bat" >"$WORKDIR/list-$k.log" 2>&1 &
+    pids+=($!)
+  done
+  wait "${pids[@]}" || true
+  cat "$WORKDIR"/list-*.log >>"$log"
+  rm -f "$WORKDIR"/list-*.bat "$WORKDIR"/list-*.log
+  fails="$(grep -c FITGIRL-EXTRACT-FAILED "$log" || true)"
+  if ((fails > 0)); then
+    echo "$fails of ${#lines[@]} commands from $list failed" >>"$log"
+    return 1
+  fi
+}
+
+# Run a .bat from the recipe line by line, handing run.exe lines to
+# _fg_run_list and everything between them to cmd.exe as one batch.
+_fg_run_bat_file() {
+  local log="$1" winwd="$2" bat="$3" line pending=() rc=0
+  local run_re='run\.exe"?[[:space:]]+"[^"]*"[[:space:]]+[^[:space:]]+[[:space:]]+"([^"]+)"'
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    line="${line%$'\r'}"
+    if [[ "$line" =~ $run_re ]]; then
+      if ((${#pending[@]})); then
+        _fg_run_lines "$log" "$winwd" step.bat "${pending[@]}" || rc=1
+        pending=()
+      fi
+      _fg_run_list "$log" "$winwd" "${BASH_REMATCH[1]}" || rc=1
+    else
+      pending+=("$line")
+    fi
+  done <"$bat"
+  if ((${#pending[@]})); then
+    _fg_run_lines "$log" "$winwd" step.bat "${pending[@]}" || rc=1
+  fi
+  return "$rc"
+}
+
+# fart.exe -w <glob> <from> "<to>" in directory $1, done in bash: <to> is a
+# path full of backslashes and only a literal replacement is wanted.
+_fg_fart() {
+  local dir="$1" args="$2" from to f files=()
+  local re='^-w[[:space:]]+([^[:space:]]+)[[:space:]]+([^[:space:]]+)[[:space:]]+"?([^"]*)"?[[:space:]]*$'
+  [[ "$args" =~ $re ]] || return 1
+  from="${BASH_REMATCH[2]}"
+  to="$(_fg_rwin "${BASH_REMATCH[3]}")"
+  shopt -s nocaseglob nullglob
+  # shellcheck disable=SC2206 # the glob is meant to expand
+  files=("$dir"/${BASH_REMATCH[1]})
+  shopt -u nocaseglob nullglob
+  for f in "${files[@]}"; do
+    FROM="$from" TO="$to" awk '{
+      out = ""; s = $0
+      while ((i = index(s, ENVIRON["FROM"])) > 0) {
+        out = out substr(s, 1, i - 1) ENVIRON["TO"]
+        s = substr(s, i + length(ENVIRON["FROM"]))
+      }
+      print out s
+    }' "$f" >"$f.fart" && mv "$f.fart" "$f"
+  done
+}
+
+# Whether every file a command line names exists in directory $1. Used after
+# a skipped optional archive to skip its follow-up steps. Assumes names
+# without spaces.
+_fg_cmd_inputs_exist() {
+  local dir="$1" toks=() tok
+  read -ra toks <<<"${2//&&/ }"
+  for tok in "${toks[@]}"; do
+    tok="${tok//\"/}"
+    case "${tok,,}" in
+    -* | /* | *['{*?']* | . | .. | del | copy | move | rd | md | cd | ren) continue ;;
+    *.*) [[ -e "$(_fg_ci_path "$dir" "${tok//\\//}")" ]] || return 1 ;;
+    esac
+  done
+}
+
+# Run command step $1 under Wine from its working directory.
+_fg_recipe_command() {
+  local i="$1" prog="${R_PROG[$1]}" args="${R_ARGS[$1]}" wd winwd log base bat rc=0
+  wd="$(_fg_rpath "${R_WD[i]}")" || wd="$R_APP"
+  mkdir -p "$wd"
+  winwd="Z:${wd//\//\\}"
+  log="$WORKDIR/log-step$(printf %02d "$i").txt"
+  base="${prog##*\\}"
+  base="${base,,}"
+
+  # The [{]cmd[}] /C body, if it's just "<something>.bat".
+  bat=""
+  if [[ "$prog" == "{cmd}" && "$args" =~ ^/[Cc][[:space:]]+\"?([^\"]+\.[Bb][Aa][Tt])\"?[[:space:]]*$ ]]; then
+    bat="${BASH_REMATCH[1]}"
+  elif [[ "$base" == *.bat ]]; then
+    bat="$prog"
+  fi
+
+  if [[ "$base" == fnr.exe || "$args" == *fnr.exe* ]]; then
+    info "  [$i] fnr.exe on arc.ini: already applied (fgrplc -> cores-1)"
+    return 0
+  elif [[ "$base" == flushfilecache.exe ]]; then
+    info "  [$i] FlushFileCache.exe: not needed"
+    return 0
+  elif [[ "$base" == fart.exe ]]; then
+    info "  [$i] fart $args"
+    _fg_fart "$wd" "$args" || rc=$?
+  elif [[ -n "$bat" ]]; then
+    info "  [$i] ${bat##*\\} (in ${R_WD[i]})"
+    local batpath
+    batpath="$(_fg_rpath "$bat")" && [[ -f "$batpath" ]] || die "Step $i: $bat not found"
+    _fg_run_bat_file "$log" "$winwd" "$batpath" || rc=$?
+  elif [[ "$prog" == "{cmd}" ]]; then
+    info "  [$i] cmd $args (in ${R_WD[i]})"
+    local line
+    line="$(_fg_rwin "cmd $args")"
+    _fg_run_lines "$log" "$winwd" step.bat "${line//%/%%}" || rc=$?
+  else
+    info "  [$i] ${prog##*\\} $args (in ${R_WD[i]})"
+    local line
+    line="\"$(_fg_rwin "$prog")\" $(_fg_rwin "$args")"
+    _fg_run_lines "$log" "$winwd" step.bat "${line//%/%%}" || rc=$?
+  fi
+
+  # Like the real installer, ignore exit codes: some steps fail harmlessly.
+  # The final checksum verification decides.
+  if ((rc != 0)); then
+    R_CMD_FAILED=$((R_CMD_FAILED + 1))
+    info "      warning: exited with code $rc (log: $(basename "$log"))"
+    [[ -f "$log" ]] && tr -d '\r' <"$log" | grep -v '^[[:space:]]*$' | tail -3 | sed 's/^/        /'
+  fi
+  return 0
+}
+
+# Delete a recipe path, refusing anything outside the game dir and {tmp}.
+_fg_recipe_remove() {
+  local p
+  p="$(_fg_rpath "$1")" || return 0
+  case "$p" in
+  "$R_APP"/* | "$R_TMP"/*) rm -rf -- "$p" ;;
+  *) info "  not removing $1: outside the game and tools dirs" ;;
+  esac
+}
+
+B_FILTERS=() B_FINALS=() B_REMOVES=() B_STEPS=()
+
+# Indexes (into EX_BINS) of archives in the last batch that wrote a file an
+# earlier archive in the batch also wrote. Based on the workers' "filename"
+# log lines, by full path, case-insensitive; directories don't count.
+_fg_batch_overlaps() {
+  local k
+  for ((k = 0; k < ${#EX_BINS[@]}; k++)); do
+    tr -d '\r' <"${EX_LOGS[k]}" 2>/dev/null |
+      awk -v k="$k" -v dest="${EX_DESTS[k]%/}" '$1 == "filename" {
+        sub(/^filename +[^ ]+ +[^ ]+ /, ""); gsub(/\\/, "/")
+        printf "%s\t%s/%s\n", k, dest, $0
+      }'
+  done | awk -F'\t' '{
+      key = tolower($2)
+      if ((key in first) && first[key] != $1) print $1 "\t" $2
+      else if (!(key in first)) first[key] = $1
+    }' | while IFS=$'\t' read -r k path; do
+      [[ -d "$path" ]] || echo "$k"
+    done | sort -nu
+}
+
+# Extract the queued archives in parallel, then move filtered ones into
+# place and run the remove steps that came between them.
+_fg_flush_batch() {
+  local k sub
+  if ((${#EX_BINS[@]})); then
+    info "Step${B_STEPS[1]:+s} $(IFS=,; echo "${B_STEPS[*]}"): extracting $(for k in "${EX_BINS[@]}"; do basename "$k"; done | paste -sd' ')"
+    extract_archives "$WORKDIR"
+    # The installer extracts these one at a time, so the later archive's copy
+    # of a shared file wins. Re-extract each such archive alone, in order.
+    if ((${#EX_BINS[@]} > 1)); then
+      local redo
+      mapfile -t redo < <(_fg_batch_overlaps)
+      if ((${#redo[@]})); then
+        local all_bins=("${EX_BINS[@]}") all_dests=("${EX_DESTS[@]}")
+        for k in "${redo[@]}"; do
+          info "$(basename "${all_bins[k]}") overwrites files from an earlier archive in this batch; re-extracting it on its own so its copies win"
+          EX_BINS=("${all_bins[k]}") EX_DESTS=("${all_dests[k]}")
+          extract_archives "$WORKDIR"
+        done
+        EX_BINS=("${all_bins[@]}") EX_DESTS=("${all_dests[@]}")
+      fi
+    fi
+    for ((k = 0; k < ${#EX_BINS[@]}; k++)); do
+      [[ -n "${B_FILTERS[k]}" ]] || continue
+      # filter=<dir>: install only that folder of the archive, without the folder
+      # itself.
+      sub="$(_fg_ci_path "${EX_DESTS[k]}" "${B_FILTERS[k]//\\//}")"
+      [[ -d "$sub" ]] || die "$(basename "${EX_BINS[k]}") has no '${B_FILTERS[k]}' folder to install"
+      mkdir -p "${B_FINALS[k]}"
+      cp -a "$sub/." "${B_FINALS[k]}/"
+      rm -rf "${EX_DESTS[k]}"
+    done
+  fi
+  for k in "${B_REMOVES[@]}"; do _fg_recipe_remove "$k"; done
+  EX_BINS=() EX_DESTS=() B_FILTERS=() B_FINALS=() B_REMOVES=() B_STEPS=()
+}
+
+# Replay the R_* steps into $2. Consecutive extract steps run as one parallel
+# batch: nothing between them could tell, and files two archives share are
+# fixed by _fg_flush_batch. Remove steps in a batch are deferred to its end
+# (they only clear the installer's temp-fitgirl folder).
+run_recipe() {
+  local workdir="$1" outdir="$2"
+  R_APP="$outdir" R_TMP="$workdir/tools" R_SRCDIR="$REPACK_DIR" R_PREFIX="$workdir/prefix"
+  EX_BINS=() EX_DESTS=()
+
+  # After a skipped optional archive, the steps up to the next archive may be
+  # its own processing; skip those that name a missing file.
+  local skipping=0 i src srcpath dst dstpath stage
+  for ((i = 0; i < ${#R_KIND[@]}; i++)); do
+    case "${R_KIND[i]}" in
+    extract)
+      src="${R_SRC[i]}"
+      srcpath="$(_fg_rpath "$src")" || die "Step $i: can't map archive path $src"
+      if [[ "$src" == "{src}"* ]]; then
+        skipping=0
+        if [[ "${R_OPT[i]}" == 1 || "$(basename "$srcpath")" == fg-optional-* ]] && ! { [[ -f "$srcpath" ]] && _fg_optional_wanted "$srcpath"; }; then
+          info "Step $i: skipping optional archive $(basename "$srcpath") (set FITGIRL_EXTRACT_OPTIONAL=\"$(basename "$srcpath" .bin | sed 's/^fg-optional-//')\" to include)"
+          skipping=1
+          continue
+        fi
+        [[ -f "$srcpath" ]] || die "Step $i: archive missing: $srcpath"
+      elif [[ ! -f "$srcpath" ]]; then
+        if [[ "${R_OPT[i]}" == 1 || "$skipping" -eq 1 ]]; then
+          info "Step $i: skipping ${src}: not there (belongs to a skipped optional archive)"
+          continue
+        fi
+        _fg_flush_batch
+        die "Step $i: $srcpath doesn't exist; an earlier step should have created it"
+      fi
+      if ! _fg_is_freearc "$srcpath"; then
+        info "Step $i: skipping $(basename "$srcpath"): not a FreeArc archive ($(stat -c %s "$srcpath") bytes, placeholder)"
+        continue
+      fi
+      dst="${R_DST[i]}"
+      dstpath="$(_fg_rpath "$dst")" || die "Step $i: can't map destination $dst"
+      # Codecs extracted into {tmp} are needed by the archives after them,
+      # and each worker copies tools/ when it starts.
+      [[ "$dst" == "{tmp}"* ]] && _fg_flush_batch
+      B_STEPS+=("$i")
+      EX_BINS+=("$srcpath")
+      if [[ -n "${R_FILT[i]}" ]]; then
+        stage="$workdir/stage-$i"
+        EX_DESTS+=("$stage") B_FILTERS+=("${R_FILT[i]}") B_FINALS+=("$dstpath")
+      else
+        EX_DESTS+=("$dstpath") B_FILTERS+=("") B_FINALS+=("")
+      fi
+      [[ "$dst" == "{tmp}"* ]] && _fg_flush_batch
+      ;;
+    remove)
+      if ((${#EX_BINS[@]})); then
+        B_REMOVES+=("${R_SRC[i]}")
+      else
+        _fg_recipe_remove "${R_SRC[i]}"
+      fi
+      ;;
+    command)
+      _fg_flush_batch
+      if [[ "$skipping" -eq 1 ]]; then
+        local wd
+        wd="$(_fg_rpath "${R_WD[i]}")" || wd="$R_APP"
+        if ! _fg_cmd_inputs_exist "$wd" "${R_PROG[i]} ${R_ARGS[i]}"; then
+          info "  [$i] skipped (acts on files from the skipped optional archive): ${R_PROG[i]##*\\} ${R_ARGS[i]}"
+          continue
+        fi
+      fi
+      _fg_recipe_command "$i"
+      ;;
+    *)
+      info "Step $i: unknown step kind '${R_KIND[i]}', ignoring"
+      ;;
+    esac
+  done
+  _fg_flush_batch
+
+  if [[ -d "$R_PREFIX" ]]; then
+    WINEPREFIX="$R_PREFIX" wineserver -k 2>/dev/null || true
+  fi
+  if ((R_CMD_FAILED)); then
+    info "Install steps complete ($R_CMD_FAILED command(s) exited non-zero)."
+  else
+    info "Install steps complete."
+  fi
+}
+
+
+# --- checksum verification -------------------------------------------------
+
+# Print "<md5>\t<strict>\t<path>" for each line of a FitGirl .md5 file. Paths
+# are relative to the file's own directory $3 (inside the game dir), usually
+# written as *..\Data\x.pak from _Redist.
+_fg_manifest_entries() {
+  local file="$1" strict="$2" mdir="$3"
+  tr -d '\r' <"$file" | awk -v strict="$strict" -v mdir="$mdir" '
+    /^[;#]/ { next }
+    match($0, /^[0-9a-fA-F]+[ \t]+\*?/) {
+      h = tolower(substr($0, 1, index($0, " ") - 1))
+      if (length(h) != 32) next
+      p = substr($0, RLENGTH + 1)
+      gsub(/\\/, "/", p)
+      n = split(mdir "/" p, a, "/")
+      m = 0
+      for (i = 1; i <= n; i++) {
+        if (a[i] == "" || a[i] == ".") continue
+        if (a[i] == "..") { if (m > 0) m--; continue }
+        out[++m] = a[i]
+      }
+      q = out[1]
+      for (i = 2; i <= m; i++) q = q "/" out[i]
+      print h "\t" strict "\t" q
+    }'
+}
+
+# Check the game dir against setup.exe's fitgirl.md5: every file must exist
+# and match. With an optional archive installed, .addon manifests are checked
+# too, as warnings only: they can't be tied to their archive, and an optional
+# pack can patch a base file the base manifest doesn't list. Returns 2 when
+# there's no manifest.
+verify_install() {
+  local workdir="$1" outdir="$2" rel manifest mdir a jobs
+  rel="${R_MANIFEST:-\{app\}\\_Redist\\fitgirl.md5}"
+  if [[ "$rel" != "{app}\\"* ]]; then
+    info "Checksum manifest isn't in the game dir ($rel); can't verify the install."
+    return 2
+  fi
+  rel="${rel#\{app\}\\}"
+  rel="${rel//\\//}"
+  # The copy from setup.exe, since the install may have appended .addon files.
+  manifest="$workdir/app/$rel"
+  [[ -f "$manifest" ]] || manifest="$(_fg_ci_path "$outdir" "$rel")"
+  if [[ ! -f "$manifest" ]]; then
+    info "No checksum manifest ($rel); can't verify the install."
+    return 2
+  fi
+  mdir="$(dirname "$rel")"
+  [[ "$mdir" == . ]] && mdir=""
+
+  {
+    _fg_manifest_entries "$manifest" 1 "$mdir"
+    if _fg_any_optional_wanted; then
+      for a in "$workdir/app/${mdir:+$mdir/}"*.addon; do
+        [[ -f "$a" ]] && _fg_manifest_entries "$a" 0 "$mdir"
+      done
+    fi
+  } >"$workdir/verify-entries"
+  (cd "$outdir" && find . -type f -printf '%P\n') >"$workdir/verify-files"
+
+  # Match manifest paths to the files on disk case-insensitively.
+  awk -F'\t' -v OFS='\t' '
+    FNR == NR { have[tolower($0)] = $0; next }
+    { print $1, $2, have[tolower($3)], $3 }
+  ' "$workdir/verify-files" "$workdir/verify-entries" >"$workdir/verify-plan"
+
+  local count bytes
+  count="$(awk -F'\t' '$3 != ""' "$workdir/verify-plan" | cut -f3 | sort -u | wc -l)"
+  bytes="$(awk -F'\t' '$3 != "" { print $3 }' "$workdir/verify-plan" | sort -u | tr '\n' '\0' |
+    (cd "$outdir" && xargs -0 -r stat -c %s) | awk '{ s += $1 } END { printf "%.0f", s }')"
+  info "Verifying $count files ($(_fg_fmt_bytes "${bytes:-0}")) against $(basename "$manifest")..."
+
+  jobs="$(_fg_jobs)"
+  awk -F'\t' '$3 != "" { print $3 }' "$workdir/verify-plan" | sort -u | tr '\n' '\0' |
+    (cd "$outdir" && xargs -0 -r -P "$jobs" -n 16 md5sum -z) >"$workdir/verify-sums"
+
+  # A path listed more than once (base and an .addon) passes if any of its
+  # hashes matches.
+  awk -F'\t' -v sums="$workdir/verify-sums" -v files="$workdir/verify-files" -v mdir="$mdir" '
+    BEGIN {
+      RS = "\0"
+      while ((getline line < sums) > 0) got[substr(line, 35)] = substr(line, 1, 32)
+      RS = "\n"
+    }
+    {
+      key = tolower($4)
+      if (!(key in name)) { order[++n] = key; name[key] = $4 }
+      if ($2) strict[key] = 1
+      if ($3 != "") { found[key] = 1; listed[$3] = 1; if (got[$3] == $1) ok[key] = 1 }
+    }
+    END {
+      while ((getline f < files) > 0)
+        if (!(f in listed) && f !~ "^prefix/" && (mdir == "" || index(f, mdir "/") != 1)) extra[++ne] = f
+      for (i = 1; i <= n; i++) {
+        k = order[i]
+        if (!found[k]) { if (strict[k]) { if (++bad <= 40) print "  MISSING: " name[k] } else optional++ }
+        else if (ok[k]) good++
+        else if (strict[k]) { if (++bad <= 40) print "  MISMATCH: " name[k] }
+        else { if (++warn <= 40) print "  warning: doesn'"'"'t match its .addon checksum: " name[k] }
+      }
+      printf ":: Verified: %d ok, %d missing or different", good, bad
+      if (warn) printf ", %d not matching an optional archive'"'"'s checksum", warn
+      if (optional) printf ", %d from optional archives not installed", optional
+      print ""
+      if (ne) {
+        printf ":: %d file(s) not in the manifest (extra content or leftovers), e.g.:\n", ne
+        for (i = 1; i <= ne && i <= 5; i++) print "     " extra[i]
+      }
+      exit bad > 0
+    }
+  ' "$workdir/verify-plan" && return 0
+  # 1 is "some files don't match"; anything else is awk itself failing, which
+  # must not pass for 2 ("no manifest to check against").
+  local rc=$?
+  ((rc == 1)) || info "The checksum check itself failed (awk exit $rc)."
+  return 1
+}
+
+
+run_movers() {
+  local outdir="$1"
+
+  if [[ ! -d "$outdir/mover" ]]; then
+    info "No mover/ directory found, skipping post-install moves."
+    return 0
+  fi
+
+  info "Running post-install mover scripts..."
+
+  local moved=0
+  for batfile in "$outdir"/mover/*.bat; do
+    [[ -f "$batfile" ]] || continue
+    info "  Processing $(basename "$batfile")..."
+
+    while IFS= read -r line; do
+      if [[ "$line" =~ ^move\ +\"([^\"]+)\"\ +\"([^\"]+)\" ]]; then
+        local src="${BASH_REMATCH[1]//\\//}"
+        local dst="${BASH_REMATCH[2]//\\//}"
+        local full_src="$outdir/$src"
+        local full_dst="$outdir/$dst"
+
+        if [[ -f "$full_src" ]]; then
+          mkdir -p "$(dirname "$full_dst")"
+          mv "$full_src" "$full_dst"
+          moved=$((moved + 1))
+        fi
+      fi
+    done < <(tr -d '\r' <"$batfile")
+  done
+
+  rmdir "$outdir/temp" 2>/dev/null || true
+
+  info "Post-install moves complete ($moved files moved)."
+}
+
+
+finish_fgpack() {
+  local outdir="$1"
+  local tool_src="$SCRIPT_DIR/tools/fgpack-finish"
+  local tool_bin="$CACHE_DIR/fgpack-finish"
+
+  local has_targets=0
+  for f in "$outdir"/*.fgpack.x2; do
+    [[ -f "$f" ]] && has_targets=1 && break
+  done
+  if [[ "$has_targets" -eq 0 ]]; then
+    info "No .fgpack.x2 sidecars found, skipping fgpack post-processing."
+    return 0
+  fi
+
+  if command -v fgpack-finish >/dev/null 2>&1; then
+    tool_bin="$(command -v fgpack-finish)"
+  elif ! command -v go >/dev/null 2>&1; then
+    info "go not found on PATH, leaving .fgpack files raw."
+    return 0
+  elif [[ ! -x "$tool_bin" ]] || find "$tool_src" -name '*.go' -newer "$tool_bin" -print -quit | grep -q .; then
+    info "Building fgpack-finish helper..."
+    mkdir -p "$CACHE_DIR"
+    if ! (cd "$tool_src" && go build -o "$tool_bin" .); then
+      info "fgpack-finish build failed, leaving .fgpack files raw."
+      return 0
+    fi
+  fi
+
+  info "Patching and remuxing leftover .fgpack files (x2 + fsb)..."
+  "$tool_bin" "$outdir" || info "fgpack-finish reported problems (see above); some .fgpack files may remain raw."
+}
+
+
+verify_bins() {
+  local repackdir="$1"
+
+  local md5file=""
+  for f in "$repackdir"/MD5/*.md5 "$repackdir"/md5/*.md5 "$repackdir"/*.md5; do
+    [[ -f "$f" ]] && md5file="$f" && break
+  done
+
+  if [[ -z "$md5file" ]]; then
+    info "No MD5 checksum file found, skipping verification."
+    return 0
+  fi
+
+  info "Verifying checksums from $(basename "$md5file")..."
+
+  local total=0
+  local passed=0
+  local failed=0
+
+  while IFS= read -r line; do
+    [[ "$line" =~ ^[[:space:]]*$ ]] && continue
+    [[ "$line" =~ ^[\;\#] ]] && continue
+
+    local hash="" fname=""
+    if [[ "$line" =~ ^([0-9a-fA-F]+)\ +\*?\.\.\\?(.+)$ ]]; then
+      hash="${BASH_REMATCH[1]}"
+      fname="${BASH_REMATCH[2]}"
+    elif [[ "$line" =~ ^([0-9a-fA-F]+)\ +\*?(.+)$ ]]; then
+      hash="${BASH_REMATCH[1]}"
+      fname="${BASH_REMATCH[2]}"
+    else
+      continue
+    fi
+
+    fname="${fname//\\//}"
+    local filepath="$repackdir/$fname"
+
+    if [[ ! -f "$filepath" ]]; then
+      info "  SKIP: $fname (not found)"
+      continue
+    fi
+
+    total=$((total + 1))
+    local actual
+    actual="$(md5sum "$filepath" | cut -d' ' -f1)"
+
+    if [[ "$actual" == "$hash" ]]; then
+      info "  OK:   $fname"
+      passed=$((passed + 1))
+    else
+      info "  FAIL: $fname (expected $hash, got $actual)"
+      failed=$((failed + 1))
+    fi
+  done < <(tr -d '\r' <"$md5file")
+
+  info "Verification: $passed/$total passed, $failed failed."
+
+  if [[ "$failed" -gt 0 ]]; then
+    die "MD5 verification failed for $failed file(s). Re-download the corrupted files."
+  fi
+
+  return 0
+}
+
+
+if [[ "$BUILD_ONLY" -eq 1 ]]; then
+  build_tools
+  info "Build complete. Now run without --build: $0 <repack-dir> -o <output-dir>"
+  exit 0
+fi
+
+if [[ "$VERIFY_ONLY" -eq 1 ]]; then
+  [[ -n "$REPACK_DIR" ]] || die "Missing <repack-dir>. Usage: $0 --verify <repack-dir>"
+  verify_bins "$REPACK_DIR"
+  exit 0
+fi
+
+if needs_build; then
+  build_tools
+else
+  info "Using cached binaries from $CACHE_DIR"
+fi
+
+WORKDIR="$(mktemp -d -t fitgirl-extract.XXXXXX)"
+# On any exit, kill the Wine processes the workers left, then delete the work
+# dir. wineserver -k doesn't wait, and the dying server rewrites its .reg
+# files, so retry the rm briefly. Never change the exit status.
+_fg_cleanup() {
+  local rc=$?
+  _fg_kill_under "$WORKDIR" || true
+  if [[ -d "$WORKDIR/prefix" ]]; then
+    WINEPREFIX="$WORKDIR/prefix" wineserver -k 2>/dev/null || true
+  fi
+  for _ in 1 2 3 4 5; do
+    rm -rf "$WORKDIR" 2>/dev/null && break
+    sleep 1
+  done
+  [[ -e "$WORKDIR" ]] && echo ":: warning: couldn't remove $WORKDIR" >&2
+  exit "$rc"
+}
+trap _fg_cleanup EXIT
+
+extract_tools "$WORKDIR"
+
+if [[ "$CHECK_ONLY" -eq 1 ]]; then
+  [[ -d "$OUTPUT_DIR" ]] || die "Nothing to check: $OUTPUT_DIR doesn't exist"
+  # Only for R_MANIFEST (where the manifest lives); its output is about replaying.
+  load_recipe "$WORKDIR" >/dev/null || true
+  verify_rc=0
+  verify_install "$WORKDIR" "$OUTPUT_DIR" || verify_rc=$?
+  ((verify_rc == 1)) && die "$OUTPUT_DIR doesn't match its checksum manifest (see above)."
+  ((verify_rc == 2)) && info "Nothing to check the files against."
+  exit 0
+fi
+
+install_app_files "$WORKDIR" "$OUTPUT_DIR"
+
+if [[ "$NO_RECIPE" -eq 0 ]] && load_recipe "$WORKDIR"; then
+  RECIPE_MODE=1
+  run_recipe "$WORKDIR" "$OUTPUT_DIR"
+else
+  select_bins
+  EX_BINS=("${BIN_FILES[@]}")
+  EX_DESTS=()
+  for _ in "${BIN_FILES[@]}"; do EX_DESTS+=("$OUTPUT_DIR"); done
+  extract_archives "$WORKDIR"
+  info "Extraction complete."
+
+  if [[ "$NO_FGPACK_FINISH" -eq 0 ]]; then
+    finish_fgpack "$OUTPUT_DIR"
+  fi
+
+  if [[ "$NO_MOVER" -eq 0 ]]; then
+    run_movers "$OUTPUT_DIR"
+  fi
+fi
+
+if [[ "$NO_VERIFY" -eq 0 ]]; then
+  verify_rc=0
+  verify_install "$WORKDIR" "$OUTPUT_DIR" || verify_rc=$?
+  if ((verify_rc == 1)); then
+    die "The install doesn't match its checksum manifest (see above). Logs: $(_fg_keep_logs "$WORKDIR")/"
+  elif ((verify_rc == 2 && R_CMD_FAILED > 0)); then
+    die "$R_CMD_FAILED install step(s) failed and there's no manifest to check the result against. Logs: $(_fg_keep_logs "$WORKDIR")/"
+  fi
+fi
+
+info "Done! Game extracted to: $OUTPUT_DIR"

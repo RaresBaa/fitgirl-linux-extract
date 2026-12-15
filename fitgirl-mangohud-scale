@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+# Lutris command prefix: scales MangoHud's font_size (given for 1080p) by
+# primary display height / 1080 before launching the game. On any failure the
+# config is left as is.
+#
+# Usage (Lutris system.prefix_command): fitgirl-mangohud-scale <game command...>
+
+scale_font() {
+  [[ -n "${MANGOHUD_CONFIG:-}" && "$MANGOHUD_CONFIG" == *font_size=* ]] || return 0
+
+  local kd
+  kd="$(command -v kscreen-doctor 2>/dev/null || true)"
+  [[ -z "$kd" && -x /run/current-system/sw/bin/kscreen-doctor ]] && kd=/run/current-system/sw/bin/kscreen-doctor
+  [[ -n "$kd" ]] || return 0
+
+  # Primary = the enabled output with the lowest priority number. Its current
+  # mode is the one marked with '*' on the Modes line.
+  local height
+  height="$("$kd" -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '
+    /^Output:/ { if (en && prio != "" && (best == "" || prio < best)) { best = prio; h = cur }
+                 en = 0; prio = ""; cur = "" }
+    /^[ \t]+enabled$/ { en = 1 }
+    /^[ \t]+priority [0-9]+$/ { prio = $2 + 0 }
+    /^[ \t]+Modes:/ { if (match($0, /[0-9]+x[0-9]+@[0-9.]+\*/)) {
+                        m = substr($0, RSTART, RLENGTH); sub(/@.*/, "", m); sub(/.*x/, "", m); cur = m } }
+    END { if (en && prio != "" && (best == "" || prio < best)) { h = cur }
+          print h }')"
+  [[ "$height" =~ ^[0-9]+$ ]] && (( height > 1080 )) || return 0
+
+  local base
+  base="$(sed -n 's/.*font_size=\([0-9]*\).*/\1/p' <<<"$MANGOHUD_CONFIG")"
+  [[ "$base" =~ ^[0-9]+$ ]] || return 0
+  MANGOHUD_CONFIG="$(sed "s/font_size=[0-9]*/font_size=$(( base * height / 1080 ))/" <<<"$MANGOHUD_CONFIG")"
+  export MANGOHUD_CONFIG
+}
+
+scale_font
+exec "$@"

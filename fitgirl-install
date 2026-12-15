@@ -1,0 +1,503 @@
+#!/usr/bin/env bash
+# Pick a FitGirl repack from SOURCE_DIR, extract it, seed a Proton prefix from
+# a shared redist template, install its redists, register it in Lutris and add
+# a desktop/menu shortcut.
+set -euo pipefail
+
+# Be the OOM killer's first pick, so a runaway extraction or redist install
+# gets killed instead of the desktop session.
+echo 1000 >"/proc/$$/oom_score_adj" 2>/dev/null || true
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/fitgirl-install"
+CONFIG_FILE="$CONFIG_DIR/config"
+
+die() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+info() { echo ":: $*"; }
+
+if ! command -v fitgirl-extract >/dev/null 2>&1; then
+  # Allow running straight out of this repo checkout too.
+  export PATH="$SCRIPT_DIR:$PATH"
+  command -v fitgirl-extract >/dev/null 2>&1 || die "fitgirl-extract not found on PATH"
+fi
+
+for cmd in lutris sqlite3 steam-run xdg-user-dir innoextract wine; do
+  command -v "$cmd" >/dev/null 2>&1 || die "Missing dependency: $cmd"
+done
+
+PROTON_DIR="${FITGIRL_INSTALL_PROTON_DIR:-$HOME/.local/share/lutris/runners/wine/proton-cachyos-x86_64}"
+UMU_RUN="${FITGIRL_INSTALL_UMU_RUN:-$HOME/.local/share/lutris/runtime/umu/umu-run}"
+TEMPLATE_PREFIX="$HOME/.local/share/lutris/fitgirl-template-prefix"
+PGA_DB="$HOME/.local/share/lutris/pga.db"
+# MangoHud overlay: one compact top-left line (FPS, CPU, GPU, RAM), its
+# background only as wide as the text. FITGIRL_INSTALL_MANGOHUD_CONFIG
+# overrides it; empty disables it. font_size is for 1080p and is scaled to the
+# primary display at launch by fitgirl-mangohud-scale.
+MANGOHUD_CONFIG="${FITGIRL_INSTALL_MANGOHUD_CONFIG-legacy_layout=0,horizontal,horizontal_stretch=0,hud_compact,position=top-left,font_size=16,background_alpha=0.4,fps,frame_timing=0,cpu_stats,gpu_stats,ram}"
+# Copied out of the repo so registered games keep working if the checkout moves.
+MANGOHUD_SCALE="$HOME/.local/share/fitgirl-install/fitgirl-mangohud-scale"
+
+[[ -d "$PROTON_DIR" ]] || die "Proton build not found at $PROTON_DIR (install proton-cachyos in Lutris, or set FITGIRL_INSTALL_PROTON_DIR)"
+[[ -x "$UMU_RUN" ]] || die "umu-run not found at $UMU_RUN (set FITGIRL_INSTALL_UMU_RUN)"
+
+# --- config -------------------------------------------------------------
+
+if [[ ! -f "$CONFIG_FILE" ]]; then
+  mkdir -p "$CONFIG_DIR"
+  cat >"$CONFIG_FILE" <<'EOF'
+# fitgirl-install config
+# SOURCE_DIR: folder containing FitGirl repack subfolders (each with its own
+#   setup.exe + fg-*.bin), e.g. your SMB-mounted downloads share.
+# INSTALL_DIR: where extracted games get installed to.
+SOURCE_DIR=
+INSTALL_DIR=
+EOF
+  die "Wrote a config template to $CONFIG_FILE - fill in SOURCE_DIR and INSTALL_DIR, then re-run."
+fi
+
+# shellcheck disable=SC1090
+source "$CONFIG_FILE"
+[[ -n "${SOURCE_DIR:-}" ]] || die "SOURCE_DIR not set in $CONFIG_FILE"
+[[ -n "${INSTALL_DIR:-}" ]] || die "INSTALL_DIR not set in $CONFIG_FILE"
+[[ -d "$SOURCE_DIR" ]] || die "SOURCE_DIR does not exist: $SOURCE_DIR"
+
+# --- find repacks ---------------------------------------------------------
+
+REPACKS=()
+for d in "$SOURCE_DIR"/*/; do
+  [[ -d "$d" ]] || continue
+  setup=""
+  for f in "$d/setup.exe" "$d/Setup.exe" "$d/SETUP.EXE"; do
+    [[ -f "$f" ]] && setup="$f" && break
+  done
+  [[ -n "$setup" ]] || continue
+  shopt -s nullglob
+  bins=("$d"fg-*.bin "$d"setup-fitgirl-*.bin)
+  shopt -u nullglob
+  [[ ${#bins[@]} -gt 0 ]] || continue
+  REPACKS+=("$d")
+done
+
+[[ ${#REPACKS[@]} -gt 0 ]] || die "No FitGirl repacks found under $SOURCE_DIR"
+
+# --- pick one ---------------------------------------------------------
+
+pick_repack() {
+  local filter="${1:-}"
+  local candidates=("${REPACKS[@]}")
+
+  if [[ -n "$filter" ]]; then
+    local matched=()
+    local c
+    for c in "${candidates[@]}"; do
+      [[ "$(basename "$c")" == *"$filter"* ]] && matched+=("$c")
+    done
+    [[ ${#matched[@]} -eq 1 ]] && echo "${matched[0]}" && return 0
+    [[ ${#matched[@]} -gt 1 ]] && candidates=("${matched[@]}")
+  fi
+
+  if command -v fzf >/dev/null 2>&1; then
+    local names=()
+    local c
+    for c in "${candidates[@]}"; do names+=("$(basename "$c")"); done
+    local chosen
+    chosen="$(printf '%s\n' "${names[@]}" | fzf --prompt="Install which repack? ")"
+    [[ -n "$chosen" ]] || die "No repack selected"
+    local i
+    for i in "${!names[@]}"; do
+      [[ "${names[$i]}" == "$chosen" ]] && echo "${candidates[$i]}" && return 0
+    done
+    die "Internal error matching selection"
+  else
+    echo "Available repacks:" >&2
+    local i
+    for i in "${!candidates[@]}"; do
+      printf '  %2d) %s\n' "$((i + 1))" "$(basename "${candidates[$i]}")" >&2
+    done
+    local n
+    read -rp "Pick a number: " n
+    [[ "$n" =~ ^[0-9]+$ && "$n" -ge 1 && "$n" -le ${#candidates[@]} ]] || die "Invalid selection"
+    echo "${candidates[$((n - 1))]}"
+  fi
+}
+
+REPACK_DIR="$(pick_repack "${1:-}")"
+REPACK_NAME="$(basename "${REPACK_DIR%/}")"
+
+DISPLAY_NAME="$(sed -E 's/[[:space:]]*\[[^][]*[Rr]epack[^][]*\][[:space:]]*$//' <<<"$REPACK_NAME")"
+[[ -n "$DISPLAY_NAME" ]] || DISPLAY_NAME="$REPACK_NAME"
+SLUG="$(tr '[:upper:]' '[:lower:]' <<<"$DISPLAY_NAME" | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g')"
+
+info "Installing: $DISPLAY_NAME (slug: $SLUG)"
+
+GAME_DIR="$INSTALL_DIR/$SLUG"
+PREFIX_DIR="$GAME_DIR/prefix"
+
+# "keep" finishes an install whose archives were re-extracted by hand: skip
+# extraction and run the remaining steps on the files already there.
+SKIP_EXTRACT=0
+if [[ -d "$GAME_DIR" ]] && [[ -n "$(ls -A "$GAME_DIR" 2>/dev/null)" ]]; then
+  read -rp "$GAME_DIR already exists and isn't empty - [o]verwrite, [k]eep files and skip extraction, or abort? [o/k/N] " ans
+  case "$ans" in
+  [OoYy]) rm -rf "$GAME_DIR" ;;
+  [Kk]) SKIP_EXTRACT=1 ;;
+  *) die "Aborted" ;;
+  esac
+fi
+
+# --- optional archives (language packs, videos, ...) ----------------------
+
+# Optional archives are skipped unless FITGIRL_EXTRACT_OPTIONAL names them. Ask
+# which to include, unless it's already set (even empty) or there's no terminal.
+pick_optional() {
+  shopt -s nullglob
+  local files=("$REPACK_DIR"/fg-optional-*.bin)
+  shopt -u nullglob
+  [[ ${#files[@]} -gt 0 ]] || return 0
+
+  local names=() lines=() f name size
+  for f in "${files[@]}"; do
+    name="$(basename "$f" .bin)"
+    name="${name#fg-optional-}"
+    size="$(numfmt --to=si --suffix=B --format='%.1f' "$(stat -c %s "$f")")"
+    names+=("$name")
+    lines+=("$(printf '%-30s %8s' "$name" "$size")")
+  done
+
+  local chosen=()
+  if command -v fzf >/dev/null 2>&1; then
+    local picked
+    picked="$(printf '%s\n' "(none)" "${lines[@]}" |
+      fzf --multi --prompt="Optional extras> " \
+        --header="Tab marks one or more, Enter confirms; (none) skips all")" || true
+    local line
+    while IFS= read -r line; do
+      [[ -n "$line" && "$line" != "(none)" ]] && chosen+=("${line%% *}")
+    done <<<"$picked"
+  else
+    echo "Optional extras in this repack:" >&2
+    local i
+    for i in "${!lines[@]}"; do printf '  %2d) %s\n' "$((i + 1))" "${lines[$i]}" >&2; done
+    local ans n
+    read -rp "Include which? (numbers separated by spaces, Enter for none) " ans
+    for n in $ans; do
+      [[ "$n" =~ ^[0-9]+$ && "$n" -ge 1 && "$n" -le ${#names[@]} ]] || die "Invalid selection: $n"
+      chosen+=("${names[$((n - 1))]}")
+    done
+  fi
+
+  export FITGIRL_EXTRACT_OPTIONAL="${chosen[*]}"
+  if [[ ${#chosen[@]} -gt 0 ]]; then
+    info "Including optional: ${chosen[*]}"
+  else
+    info "No optional extras selected."
+  fi
+}
+
+if [[ "$SKIP_EXTRACT" -eq 0 && -z "${FITGIRL_EXTRACT_OPTIONAL+set}" && -t 0 ]]; then
+  pick_optional
+fi
+
+# --- extract ---------------------------------------------------------
+
+if [[ "$SKIP_EXTRACT" -eq 1 ]]; then
+  info "Keeping the existing files in $GAME_DIR, skipping extraction."
+  # Kept files get the same checksum check a full extraction ends with.
+  fitgirl-extract "$REPACK_DIR" -o "$GAME_DIR" --check-only ||
+    die "The kept files don't match the repack's checksums - re-extract the failing archives (fitgirl-extract ... --only fg-NN.bin), or choose [o]verwrite."
+else
+  info "Extracting..."
+  fitgirl-extract "$REPACK_DIR" -o "$GAME_DIR" ||
+    die "Extraction failed. Once the failed archives are re-extracted (command above), re-run this and choose [k]eep."
+fi
+
+# --- shared redist template prefix (built once, reused for every game) ---
+
+if [[ ! -e "$TEMPLATE_PREFIX/system.reg" ]]; then
+  info "Building the shared redist template prefix (one-time, ~a minute)..."
+  rm -rf "$TEMPLATE_PREFIX"
+  mkdir -p "$TEMPLATE_PREFIX"
+  # createprefix exits non-zero ("ShellExecuteEx failed") even when the prefix
+  # is fine, so check for the result instead.
+  WINEPREFIX="$TEMPLATE_PREFIX" WINEARCH=win64 PROTONPATH="$PROTON_DIR" \
+    GAMEID=umu-default PROTON_VERB=waitforexitandrun \
+    steam-run "$UMU_RUN" createprefix || true
+  [[ -e "$TEMPLATE_PREFIX/system.reg" ]] || die "Failed to create the template prefix at $TEMPLATE_PREFIX"
+  # vcrun2005/2008 are left out: their installers often fail under Wine and
+  # abort the whole winetricks batch.
+  WINEPREFIX="$TEMPLATE_PREFIX" WINE="$PROTON_DIR/files/bin/wine" \
+    steam-run winetricks --unattended \
+    vcrun2010 vcrun2012 vcrun2013 vcrun2022 \
+    d3dx9 d3dcompiler_47 xact xinput
+
+fi
+
+# winetricks' vcrun2022 is an old build (14.44) and leaves the x64 install
+# incomplete, and newer Unreal games refuse to start below a minimum version
+# (UE 5.6+ wants >= 14.50.35719). So install Microsoft's latest redist
+# (aka.ms/vc14) and reapply it whenever a newer one is downloaded. It's kept
+# under ~/.cache because umu's container can't see /tmp.
+VCREDIST_DIR="$HOME/.cache/fitgirl-install/vcredist-latest"
+mkdir -p "$VCREDIST_DIR"
+for arch in x64 x86; do
+  f="$VCREDIST_DIR/vc_redist.$arch.exe"
+  if [[ ! -f "$f" ]] || [[ -n "$(find "$f" -mtime +7)" ]]; then
+    curl -fsSL -o "$f.part" "https://aka.ms/vc14/vc_redist.$arch.exe" && mv "$f.part" "$f" ||
+      info "  warning: couldn't download the latest vc_redist.$arch.exe, using cached copy if any"
+  fi
+done
+VCREDIST_VERSION="$(strings -el "$VCREDIST_DIR/vc_redist.x64.exe" 2>/dev/null | grep -A1 -m1 '^FileVersion$' | tail -1)"
+if [[ -n "$VCREDIST_VERSION" && "$(cat "$TEMPLATE_PREFIX/.vcredist-version" 2>/dev/null)" != "$VCREDIST_VERSION" ]]; then
+  info "Installing VC++ redist $VCREDIST_VERSION into the template prefix..."
+  for arch in x64 x86; do
+    WINEPREFIX="$TEMPLATE_PREFIX" WINEARCH=win64 PROTONPATH="$PROTON_DIR" \
+      GAMEID=umu-default PROTON_VERB=waitforexitandrun \
+      steam-run "$UMU_RUN" "$VCREDIST_DIR/vc_redist.$arch.exe" /install /quiet /norestart ||
+      info "  warning: vc_redist.$arch.exe exited non-zero, continuing"
+  done
+  echo "$VCREDIST_VERSION" >"$TEMPLATE_PREFIX/.vcredist-version"
+fi
+
+if [[ ! -e "$PREFIX_DIR/system.reg" ]]; then
+  info "Seeding prefix from the redist template..."
+  cp -a "$TEMPLATE_PREFIX" "$PREFIX_DIR"
+fi
+
+# --- bundled redists (_Redist/) -------------------------------------------
+
+if [[ -d "$GAME_DIR/_Redist" ]]; then
+  while IFS= read -r -d '' exe; do
+    base="$(basename "$exe")"
+    case "$base" in
+    [Vv][Cc]_redist*.exe) flags="/install /quiet /norestart" ;;
+    dxwebsetup.exe) flags="/Q" ;;
+    DXSETUP.exe) flags="/silent" ;;
+    *) continue ;;
+    esac
+    info "Installing bundled redist: $base"
+    # shellcheck disable=SC2086
+    if ! WINEPREFIX="$PREFIX_DIR" WINEARCH=win64 PROTONPATH="$PROTON_DIR" \
+      GAMEID=umu-default PROTON_VERB=waitforexitandrun \
+      steam-run "$UMU_RUN" "$exe" $flags; then
+      info "  warning: $base exited non-zero, continuing"
+    fi
+  done < <(find "$GAME_DIR/_Redist" -maxdepth 1 -type f -print0)
+fi
+
+# --- detect the main exe ---------------------------------------------------
+
+NOT_GAME_EXE='(^|/)(UnityCrashHandler|UnrealCEFSubProcess|EpicWebHelper|CrashReportClient|CrashHandler|vc_redist|dxwebsetup|DXSETUP|UnInstall|Uninstall)[^/]*$'
+mapfile -t CANDIDATES < <(find "$GAME_DIR" -maxdepth 1 -iname "*.exe" -printf '%f\n' |
+  grep -viE "$NOT_GAME_EXE" || true)
+# Some games keep their exe one level down (e.g. Retail/Game.exe).
+if [[ ${#CANDIDATES[@]} -eq 0 ]]; then
+  mapfile -t CANDIDATES < <(find "$GAME_DIR" -mindepth 2 -maxdepth 2 \
+    -not -path "$PREFIX_DIR/*" -not -path "$GAME_DIR/_Redist/*" -iname "*.exe" -printf '%P\n' |
+    grep -viE "$NOT_GAME_EXE" || true)
+fi
+# Unreal Engine games without a launcher stub only have
+# <Project>/Binaries/Win64/<Project>.exe.
+if [[ ${#CANDIDATES[@]} -eq 0 ]]; then
+  mapfile -t CANDIDATES < <(find "$GAME_DIR" -mindepth 4 -maxdepth 4 \
+    -ipath "$GAME_DIR/*/Binaries/Win64/*.exe" -not -ipath "$GAME_DIR/Engine/*" \
+    -not -path "$PREFIX_DIR/*" -printf '%P\n' |
+    grep -viE "$NOT_GAME_EXE" || true)
+fi
+
+if [[ ${#CANDIDATES[@]} -eq 1 ]]; then
+  EXE_REL="${CANDIDATES[0]}"
+elif [[ ${#CANDIDATES[@]} -eq 0 ]]; then
+  die "Couldn't find a likely game .exe in $GAME_DIR - install it manually via Lutris's Add Game dialog"
+else
+  echo "Multiple candidate .exe files found:" >&2
+  for i in "${!CANDIDATES[@]}"; do
+    printf '  %2d) %s\n' "$((i + 1))" "${CANDIDATES[$i]}" >&2
+  done
+  read -rp "Which one is the game? " n
+  [[ "$n" =~ ^[0-9]+$ && "$n" -ge 1 && "$n" -le ${#CANDIDATES[@]} ]] || die "Invalid selection"
+  EXE_REL="${CANDIDATES[$((n - 1))]}"
+fi
+
+info "Game exe: $EXE_REL"
+
+# --- icon (for the desktop shortcut) ---------------------------------------
+
+ICON_PATH=""
+
+# Print the largest usable icon in a Windows exe, or nothing. Every entry is
+# extracted, since `icotool -x --index=N` ignores the index. Entries can be
+# malformed, so only square images that fully decode count.
+best_exe_icon() {
+  local exe="$1" dir="$2" png w h best="" best_w=0
+  wrestool -x -t 14 "$exe" -o "$dir/icon.ico" 2>/dev/null && [[ -s "$dir/icon.ico" ]] || return 0
+  mkdir -p "$dir/png"
+  icotool -x "$dir/icon.ico" -o "$dir/png/" 2>/dev/null || true
+  for png in "$dir"/png/*.png; do
+    [[ -s "$png" ]] || continue
+    read -r w h < <(convert "$png" -format '%w %h\n' info: 2>/dev/null) || continue
+    [[ -n "$w" && "$w" == "$h" && "$w" -gt "$best_w" ]] || continue
+    # A full decode must succeed without warnings (catches truncated data).
+    convert -regard-warnings "$png" -format '' info: >/dev/null 2>&1 || continue
+    best="$png"
+    best_w="$w"
+  done
+  if [[ -n "$best" ]]; then echo "$best"; fi
+}
+
+if command -v wrestool >/dev/null 2>&1 && command -v icotool >/dev/null 2>&1 && command -v convert >/dev/null 2>&1; then
+  ICON_TMP="$(mktemp -d)"
+  # An Unreal Engine game's top-level exe is a launcher stub with the stock UE
+  # logo or no icon at all. Try <Game>/Binaries/Win64/*-Shipping.exe first, then
+  # any other exe there.
+  icon_sources=()
+  while IFS= read -r -d '' f; do icon_sources+=("$f"); done < <(
+    find "$GAME_DIR" -path "$PREFIX_DIR" -prune -o -path "$GAME_DIR/Engine" -prune -o \
+      -path '*/Binaries/Win64/*-Shipping.exe' -print0 2>/dev/null
+    find "$GAME_DIR" -path "$PREFIX_DIR" -prune -o -path "$GAME_DIR/Engine" -prune -o \
+      -path '*/Binaries/Win64/*.exe' ! -name '*-Shipping.exe' -print0 2>/dev/null
+  )
+  icon_sources+=("$GAME_DIR/$EXE_REL")
+  n=0
+  for src in "${icon_sources[@]}"; do
+    n=$((n + 1))
+    mkdir -p "$ICON_TMP/$n"
+    best="$(best_exe_icon "$src" "$ICON_TMP/$n")"
+    if [[ -n "$best" ]]; then
+      mkdir -p "$HOME/.local/share/icons/fitgirl-install"
+      cp "$best" "$HOME/.local/share/icons/fitgirl-install/${SLUG}.png"
+      ICON_PATH="$HOME/.local/share/icons/fitgirl-install/${SLUG}.png"
+      break
+    fi
+  done
+  rm -rf "$ICON_TMP"
+fi
+
+LUTRIS_CUSTOM_ICON=0
+LUTRIS_CUSTOM_COVER=0
+LUTRIS_CUSTOM_BANNER=0
+if [[ -n "$ICON_PATH" ]]; then
+  info "Extracted game icon: $ICON_PATH"
+  # Lutris shows lutris_<slug>.png from the hicolor theme as the game's icon.
+  LUTRIS_ICON_DIR="$HOME/.local/share/icons/hicolor/128x128/apps"
+  mkdir -p "$LUTRIS_ICON_DIR"
+  if convert "$ICON_PATH" -resize 128x128 -background none -gravity center -extent 128x128 \
+    "$LUTRIS_ICON_DIR/lutris_${SLUG}.png" 2>/dev/null; then
+    LUTRIS_CUSTOM_ICON=1
+  fi
+  # No art is fetched online: build Lutris's cover (264x352) and banner (184x69)
+  # from the icon, centred on a blurred, darkened enlargement of itself.
+  icon_art() {
+    local w="$1" h="$2" size="$3" out="$4"
+    mkdir -p "$(dirname "$out")"
+    convert \( "$ICON_PATH" -background '#202020' -alpha remove -resize "${w}x${h}^" \
+      -gravity center -extent "${w}x${h}" -blur 0x18 -modulate 55 \) \
+      \( "$ICON_PATH" -resize "${size}x${size}" \) -gravity center -composite \
+      -quality 92 "$out" 2>/dev/null
+  }
+  if icon_art 264 352 200 "$HOME/.local/share/lutris/coverart/${SLUG}.jpg"; then
+    LUTRIS_CUSTOM_COVER=1
+  fi
+  if icon_art 184 69 60 "$HOME/.local/share/lutris/banners/${SLUG}.jpg"; then
+    LUTRIS_CUSTOM_BANNER=1
+  fi
+else
+  info "No icon found in $EXE_REL, shortcut will use a generic icon"
+fi
+
+# --- register in Lutris ---------------------------------------------------
+
+# `lutris -i` always opens the install GUI, and the prefix and redists are
+# already set up, so register the game directly: write the config file and
+# pga.db row a create_prefix-only install would produce.
+info "Registering with Lutris..."
+
+sqlite3 "$PGA_DB" "delete from games where slug='${SLUG//\'/\'\'}';" 2>/dev/null
+rm -f "$HOME/.config/lutris/games/${SLUG}-local-"*.yml
+
+if [[ -n "$MANGOHUD_CONFIG" ]]; then
+  install -Dm755 "$SCRIPT_DIR/fitgirl-mangohud-scale" "$MANGOHUD_SCALE"
+  # The flake patches the shebang to a /nix/store bash, which breaks once that
+  # is garbage-collected, so un-pin it in the copy.
+  sed -i '1s|^#!.*|#!/usr/bin/env bash|' "$MANGOHUD_SCALE"
+fi
+
+CONFIG_PATH="${SLUG}-local-$(date +%s)"
+mkdir -p "$HOME/.config/lutris/games"
+cat >"$HOME/.config/lutris/games/${CONFIG_PATH}.yml" <<EOF
+game:
+  exe: ${GAME_DIR}/${EXE_REL}
+  prefix: ${PREFIX_DIR}
+game_slug: ${SLUG}
+name: ${DISPLAY_NAME}
+script:
+  game:
+    exe: \$GAMEDIR/${EXE_REL}
+    prefix: \$GAMEDIR/prefix
+  installer:
+  - task:
+      arch: win64
+      prefix: ${PREFIX_DIR}
+      wine_path: ${PROTON_DIR}/files/bin/wine
+  system:
+    env:
+      PROTONPATH: ${PROTON_DIR}
+      PROTON_LARGE_ADDRESS_AWARE: '1'
+      WINE_LARGE_ADDRESS_AWARE: '1'
+  wine:
+    d3d_extras: false
+    dgvoodoo2: false
+    dxvk: true
+    dxvk_nvapi: false
+    version: proton-cachyos-x86_64
+    vkd3d: true
+slug: ${SLUG}-local
+system:
+$([[ -n "$MANGOHUD_CONFIG" ]] && printf '  mangohud: true\n  prefix_command: %s\n' "$MANGOHUD_SCALE")
+  env:
+    PROTONPATH: ${PROTON_DIR}
+    PROTON_LARGE_ADDRESS_AWARE: '1'
+    WINE_LARGE_ADDRESS_AWARE: '1'
+$([[ -n "$MANGOHUD_CONFIG" ]] && echo "    MANGOHUD_CONFIG: ${MANGOHUD_CONFIG}")
+version: FitGirl Repack
+wine:
+  d3d_extras: false
+  dgvoodoo2: false
+  dxvk: true
+  dxvk_nvapi: false
+  version: proton-cachyos-x86_64
+  vkd3d: true
+EOF
+
+NOW="$(date +%s)"
+sqlite3 "$PGA_DB" "insert into games
+  (name, slug, installer_slug, platform, runner, directory, installed, installed_at, configpath,
+   has_custom_banner, has_custom_icon, has_custom_coverart_big, playtime)
+  values ('${DISPLAY_NAME//\'/\'\'}', '${SLUG//\'/\'\'}', '${SLUG//\'/\'\'}-local', 'Windows', 'wine',
+   '${GAME_DIR//\'/\'\'}', 1, ${NOW}, '${CONFIG_PATH//\'/\'\'}', ${LUTRIS_CUSTOM_BANNER}, ${LUTRIS_CUSTOM_ICON}, ${LUTRIS_CUSTOM_COVER}, 0);"
+
+GAME_ID="$(sqlite3 "$PGA_DB" "select id from games where configpath='${CONFIG_PATH//\'/\'\'}';" 2>/dev/null)"
+[[ -n "$GAME_ID" ]] || die "Failed to register '$SLUG' with Lutris (no row after insert)"
+
+# --- desktop/menu shortcut -------------------------------------------------
+
+SHORTCUT_NAME="net.lutris.${SLUG}-${GAME_ID}.desktop"
+SHORTCUT_CONTENT="[Desktop Entry]
+Type=Application
+Name=${DISPLAY_NAME}
+Icon=${ICON_PATH:-lutris_${SLUG}}
+Exec=env LUTRIS_SKIP_INIT=1 lutris lutris:rungameid/${GAME_ID}
+Categories=Game
+TryExec=lutris
+"
+
+DESKTOP_DIR="$(xdg-user-dir DESKTOP)"
+mkdir -p "$DESKTOP_DIR" "$HOME/.local/share/applications"
+printf '%s' "$SHORTCUT_CONTENT" >"$DESKTOP_DIR/$SHORTCUT_NAME"
+chmod +x "$DESKTOP_DIR/$SHORTCUT_NAME"
+printf '%s' "$SHORTCUT_CONTENT" >"$HOME/.local/share/applications/$SHORTCUT_NAME"
+
+info "Done. '$DISPLAY_NAME' is installed and registered in Lutris (id $GAME_ID)."
+info "Desktop shortcut: $DESKTOP_DIR/$SHORTCUT_NAME"
